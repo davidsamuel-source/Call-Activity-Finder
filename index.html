@@ -97,7 +97,7 @@ const dbp=init();
 
 $("load").onclick=async()=>{
   const url=$("url").value.trim(),key=$("key").value.trim();
-  if(!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(url)||!key){msg("Enter the web app URL and the access key.",true);return}
+  if(!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)||!key){msg("Enter the web app URL and the access key.",true);return}
   $("load").disabled=true;msg("Starting SQL engine…");
   try{db=await dbp;conn=await db.connect();store.set("cfg",{url,key});$("dstat").textContent="Connected";$("run").disabled=false;msg("")}
   catch(e){msg(e.message||String(e),true)}
