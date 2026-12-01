@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lead Call Activity Checker</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;600;700&display=swap">
+<style>
+:root{--bg:#f4f7f9;--card:#fff;--ink:#14202b;--mut:#5d6c79;--line:#d9e1e7;--acc:#0b6e8a;--bad:#b4412c;--ok:#2d7a4f;--warn:#a8741a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Public Sans",system-ui,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:16px;margin:0 0 10px}
+.sub{color:var(--mut);margin:0 0 18px}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+label{display:block;font-size:13px;font-weight:600;margin:0 0 4px}
+input,textarea,select{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;font:inherit;background:#fff;color:var(--ink)}
+textarea{min-height:90px;resize:vertical}
+button{font:inherit;font-weight:600;padding:9px 16px;border-radius:6px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}
+button.ghost{background:#fff;color:var(--acc)}button:disabled{opacity:.5;cursor:wait}
+:focus-visible{outline:3px solid #7ec3d6;outline-offset:1px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.stat{border-left:4px solid var(--acc);padding:4px 10px}.stat b{display:block;font-size:22px}.stat span{font-size:12px;color:var(--mut)}
+.stat.bad{border-color:var(--bad)}
+.wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{background:#eef3f6;position:sticky;top:0}
+.t-Never{color:var(--bad);font-weight:600}.t-Under{color:var(--warn);font-weight:600}.t-Worked{color:var(--ok);font-weight:600}.t-No{color:var(--mut);font-weight:600}
+#msg{font-size:13px;color:var(--mut);margin-top:8px;white-space:pre-wrap}#msg.err{color:var(--bad)}
+.warn{font-size:13px;color:var(--warn);margin-top:6px}
+@media(max-width:600px){h1{font-size:20px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Lead call activity checker</h1>
+<p class="sub">Paste HubSpot IDs, pick the assignment time, and get calls made after it. Fetches only the calls for your IDs from BigQuery, then runs the report SQL in your browser (DuckDB).</p>
+
+<section>
+<h2>1. Connection</h2>
+<div class="grid">
+<div><label for="url">Web app URL</label><input id="url" placeholder="https://script.google.com/macros/s/…/exec"></div>
+<div><label for="key">Access key</label><input id="key" type="password"></div>
+</div>
+<div class="row"><button id="load">Connect</button><span id="dstat" class="sub" style="margin:0">Not connected</span></div>
+<div id="msg"></div>
+</section>
+
+<section>
+<h2>2. HubSpot IDs and rules</h2>
+<label for="ids">HubSpot IDs, comma or line separated. Add @ to set a different time for one ID, e.g. 208257537057@2026-11-20 10:30</label>
+<textarea id="ids" placeholder="208257537057, 300000285954, 300000162380"></textarea>
+<div class="grid" style="margin-top:12px">
+<div><label for="cut">Count calls after (IST)</label><input id="cut" type="datetime-local"></div>
+<div><label for="sla">Speed-to-lead target (hours)</label><input id="sla" type="number" value="24" min="0.5" step="0.5"></div>
+<div><label for="mind">Connected call = answered and at least (seconds)</label><input id="mind" type="number" value="30" min="0"></div>
+<div><label for="mina">Minimum attempts in first 7 days</label><input id="mina" type="number" value="3" min="1"></div>
+</div>
+<div class="row"><button id="run" disabled>Run report</button></div>
+</section>
+
+<section id="out" hidden>
+<h2>3. Results</h2>
+<div class="stats" id="stats"></div>
+<div id="issues" class="warn"></div>
+<div class="row"><label style="margin:0">Roll up by</label>
+<select id="grp" style="width:auto"><option value="pod">POD</option><option value="caller">Caller</option></select></div>
+<div class="wrap" style="margin-top:8px"><table id="roll"></table></div>
+<div class="row"><input id="q" placeholder="Search ID, caller or POD" style="max-width:260px">
+<select id="fs" style="width:auto"><option value="">All statuses</option><option>Never called</option><option>Under-worked</option><option>Worked</option><option>No call history</option></select>
+<button id="dl" class="ghost">Download CSV</button></div>
+<div class="wrap" style="max-height:480px;margin-top:8px"><table id="res"></table></div>
+</section>
+
+<section><h2>Run history</h2><div id="hist" class="sub" style="margin:0">No runs yet</div></section>
+</main>
+
+<script type="module">
+import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm";
+const $=id=>document.getElementById(id);
+let db=null,conn=null,rows=[],cols=[];
+const msg=(t,e)=>{$("msg").textContent=t;$("msg").className=e?"err":""};
+const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+const cfg=store.get("cfg",{});$("url").value=cfg.url||"";$("key").value=cfg.key||"";
+
+async function init(){
+  const b=await duckdb.selectBundle(duckdb.getJsDelivrBundles());
+  const w=new Worker(URL.createObjectURL(new Blob([`importScripts("${b.mainWorker}");`],{type:"text/javascript"})));
+  const db=new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING),w);
+  await db.instantiate(b.mainModule,b.pthreadWorker);
+  return db;
+}
+const dbp=init();
+
+$("load").onclick=async()=>{
+  const url=$("url").value.trim(),key=$("key").value.trim();
+  if(!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(url)||!key){msg("Enter the web app URL and the access key.",true);return}
+  $("load").disabled=true;msg("Starting SQL engine…");
+  try{db=await dbp;conn=await db.connect();store.set("cfg",{url,key});$("dstat").textContent="Connected";$("run").disabled=false;msg("")}
+  catch(e){msg(e.message||String(e),true)}
+  $("load").disabled=false;
+};
+
+function parseIds(txt){
+  const ok=[],bad=[],seen=new Set();let dup=0;const def=$("cut").value;
+  for(const tok of txt.split(/[,\n;]+/).map(s=>s.trim()).filter(Boolean)){
+    const [i,d]=tok.split("@").map(s=>s.trim());
+    let c=(d||def||"").replace("T"," ");
+    if(/^\d{4}-\d{2}-\d{2}$/.test(c))c+=" 00:00";
+    if(!/^\d+$/.test(i)||!/^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}$/.test(c)){bad.push(tok);continue}
+    const k=i+"|"+c;if(seen.has(k)){dup++;continue}seen.add(k);ok.push([i,c+":00"]);
+  }
+  return{ok,bad,dup};
+}
+
+$("run").onclick=async()=>{
+  const p=parseIds($("ids").value);
+  if(!p.ok.length){msg("No valid IDs or no assignment time. IDs must be numbers and a time is required.",true);return}
+  $("run").disabled=true;msg("Fetching calls…");
+  try{
+    const c=store.get("cfg",{});
+    const r=await fetch(c.url,{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify({key:c.key,ids:[...new Set(p.ok.map(x=>x[0]))]})});
+    const d=await r.json();if(d.error)throw new Error(d.error);
+    await conn.query("DROP TABLE IF EXISTS calls");
+    if(d.rows.length){
+      await db.registerFileText("calls.json",JSON.stringify(d.rows));
+      await conn.query(`CREATE TABLE calls AS SELECT trim(id) AS id,
+        try_strptime(ts,['%Y-%m-%d %H:%M:%S','%m/%d/%Y %H:%M:%S','%-m/%-d/%Y %-H:%M:%S'])+INTERVAL 330 MINUTE AS ts,
+        try_cast(dur AS DOUBLE) AS dur, disp, owner, team AS pod
+        FROM read_json('calls.json',columns={id:'VARCHAR',ts:'VARCHAR',dur:'VARCHAR',disp:'VARCHAR',owner:'VARCHAR',team:'VARCHAR'})`);
+    }else await conn.query("CREATE TABLE calls(id VARCHAR,ts TIMESTAMP,dur DOUBLE,disp VARCHAR,owner VARCHAR,pod VARCHAR)");
+    msg("Running SQL…");
+    const mind=+$("mind").value||0;
+    await conn.query("DROP TABLE IF EXISTS ids");
+    await conn.query("CREATE TABLE ids(id VARCHAR,cutoff TIMESTAMP)");
+    for(let i=0;i<p.ok.length;i+=500)
+      await conn.query("INSERT INTO ids VALUES "+p.ok.slice(i,i+500).map(([a,b])=>`('${a}','${b}')`).join(","));
+    const t0=performance.now();
+    const res=await conn.query(`
+      WITH h AS (SELECT id,count(*) n FROM calls WHERE id IN (SELECT id FROM ids) GROUP BY id),
+      j AS (SELECT i.id,i.cutoff,c.ts,c.dur,c.disp,c.owner,c.pod FROM ids i LEFT JOIN calls c ON c.id=i.id AND c.ts>=i.cutoff)
+      SELECT j.id AS hubspot_id, strftime(any_value(cutoff),'%Y-%m-%d %H:%M') AS counted_after,
+        count(ts)::INTEGER AS total_calls,
+        (count(*) FILTER (WHERE disp='Answered' AND dur>=${mind}))::INTEGER AS connected_calls,
+        (count(*) FILTER (WHERE ts<cutoff+INTERVAL 1 DAY))::INTEGER AS calls_24h,
+        (count(*) FILTER (WHERE ts<cutoff+INTERVAL 2 DAY))::INTEGER AS calls_48h,
+        (count(*) FILTER (WHERE ts<cutoff+INTERVAL 7 DAY))::INTEGER AS calls_7d,
+        strftime(min(ts),'%Y-%m-%d %H:%M') AS first_call,
+        strftime(max(ts),'%Y-%m-%d %H:%M') AS last_call,
+        round(date_diff('minute',any_value(cutoff),min(ts))/60.0,1)::DOUBLE AS hrs_to_first_call,
+        CASE WHEN count(ts)>1 THEN round(date_diff('minute',min(ts),max(ts))/60.0/(count(ts)-1),1) END::DOUBLE AS avg_gap_hrs,
+        arg_max(owner,ts) AS caller, arg_max(pod,ts) AS pod,
+        coalesce(any_value(h.n),0)::INTEGER AS history
+      FROM j LEFT JOIN h ON h.id=j.id GROUP BY j.id,j.cutoff ORDER BY j.id`);
+    const sla=+$("sla").value,mina=+$("mina").value;
+    rows=res.toArray().map(r=>{const o=r.toJSON();
+      const h=o.history;delete o.history;
+      o.connect_rate_pct=o.total_calls?Math.round(100*o.connected_calls/o.total_calls):"";
+      o.sla=o.total_calls&&o.hrs_to_first_call<=sla?"Met":"Missed";
+      o.status=!h?"No call history":!o.total_calls?"Never called":o.calls_7d<mina?"Under-worked":"Worked";
+      o.caller=o.caller||"";o.pod=o.pod||"";o.first_call=o.first_call||"";o.last_call=o.last_call||"";
+      o.hrs_to_first_call=o.hrs_to_first_call??"";o.avg_gap_hrs=o.avg_gap_hrs??"";return o});
+    cols=Object.keys(rows[0]);
+    const ms=Math.round(performance.now()-t0);
+    $("issues").innerHTML=[p.bad.length&&`Skipped ${p.bad.length} invalid entries: ${p.bad.slice(0,8).join(", ")}${p.bad.length>8?"…":""}`,p.dup&&`Removed ${p.dup} duplicates`].filter(Boolean).join("<br>");
+    msg(`Query finished in ${ms} ms`);
+    $("out").hidden=false;draw();saveHist(p);
+  }catch(e){msg(e.message||String(e),true)}
+  $("run").disabled=false;
+};
+
+const pct=(a,b)=>b?Math.round(100*a/b)+"%":"–";
+const avg=a=>a.length?(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1):"–";
+function draw(){
+  const n=rows.length,nc=rows.filter(r=>r.status==="Never called").length,nh=rows.filter(r=>r.status==="No call history").length;
+  const hrs=rows.filter(r=>r.hrs_to_first_call!=="").map(r=>r.hrs_to_first_call);
+  const S=[["Leads checked",n],["Never called",nc,1],["Under-worked",rows.filter(r=>r.status==="Under-worked").length,1],["Target met",pct(rows.filter(r=>r.sla==="Met").length,n)],["Avg calls per lead",avg(rows.map(r=>r.total_calls))],["Avg hrs to first call",avg(hrs)],["Connect rate",pct(rows.reduce((a,r)=>a+r.connected_calls,0),rows.reduce((a,r)=>a+r.total_calls,0))],["No call history",nh,nh>0]];
+  $("stats").innerHTML=S.map(s=>`<div class="stat ${s[2]?"bad":""}"><b>${s[1]}</b><span>${s[0]}</span></div>`).join("");
+  const g=$("grp").value,m={};
+  rows.forEach(r=>{const k=r[g]||"Unassigned / no calls";(m[k]=m[k]||[]).push(r)});
+  $("roll").innerHTML="<tr><th>"+(g==="pod"?"POD":"Caller")+"</th><th>Leads</th><th>Never called</th><th>Avg calls</th><th>Avg hrs to first call</th><th>Target met</th><th>Connect rate</th></tr>"+
+    Object.entries(m).sort((a,b)=>b[1].length-a[1].length).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v.length}</td><td>${v.filter(r=>r.status==="Never called").length}</td><td>${avg(v.map(r=>r.total_calls))}</td><td>${avg(v.filter(r=>r.hrs_to_first_call!=="").map(r=>r.hrs_to_first_call))}</td><td>${pct(v.filter(r=>r.sla==="Met").length,v.length)}</td><td>${pct(v.reduce((a,r)=>a+r.connected_calls,0),v.reduce((a,r)=>a+r.total_calls,0))}</td></tr>`).join("");
+  const q=$("q").value.toLowerCase(),fs=$("fs").value;
+  const f=rows.filter(r=>(!fs||r.status===fs)&&(!q||(r.hubspot_id+r.caller+r.pod).toLowerCase().includes(q)));
+  $("res").innerHTML="<tr>"+cols.map(c=>`<th>${c}</th>`).join("")+"</tr>"+f.slice(0,500).map(r=>"<tr>"+cols.map(c=>c==="status"?`<td class="t-${r[c].split(" ")[0]}">${r[c]}</td>`:`<td>${esc(String(r[c]))}</td>`).join("")+"</tr>").join("")+(f.length>500?`<tr><td colspan="${cols.length}">Showing 500 of ${f.length}. The CSV has all rows.</td></tr>`:"");
+}
+const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+["grp","q","fs"].forEach(i=>$(i).oninput=draw);
+
+$("dl").onclick=()=>{
+  const q=v=>/[",\n]/.test(v)?`"${String(v).replace(/"/g,'""')}"`:v;
+  const csv=[cols.join(",")].concat(rows.map(r=>cols.map(c=>q(r[c])).join(","))).join("\n");
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
+  a.download="call-activity-"+new Date().toISOString().slice(0,16).replace(/[:T]/g,"-")+".csv";a.click();
+};
+
+function saveHist(p){
+  const h=store.get("hist",[]);
+  h.unshift({t:new Date().toLocaleString(),n:p.ok.length,c:$("cut").value.replace("T"," "),nc:rows.filter(r=>r.status==="Never called").length});
+  store.set("hist",h.slice(0,15));showHist();
+}
+function showHist(){
+  const h=store.get("hist",[]);
+  if(h.length)$("hist").innerHTML=h.map(x=>`${esc(x.t)}: ${x.n} leads after ${esc(x.c||"per-ID time")}, ${x.nc} never called`).join("<br>");
+}
+showHist();
+</script>
+</body>
+</html>
